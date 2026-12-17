@@ -1,0 +1,28 @@
+<resources>
+    <string name="app_name">PDF Multi Viewer</string>
+    <string name="add_tab_symbol">+</string>
+    <string name="close_tab_symbol">✕</string>
+    <string name="open_pdf">Abrir PDF</string>
+    <string name="close_tab">Cerrar pestaña</string>
+    <string name="empty_title">No hay documentos PDF abiertos</string>
+    <string name="empty_subtitle">Toca + para abrir uno o varios archivos PDF</string>
+    <string name="pdf_page_content_desc">Página de documento PDF</string>
+    <string name="error_open_pdf">No se pudo abrir el PDF: %1$s</string>
+    <string name="error_pdf_password">«%1$s» está protegido con contraseña y no se puede abrir.</string>
+    <string name="error_pdf_permission">Sin permiso para leer «%1$s». Vuelve a abrirlo desde archivos.</string>
+    <string name="error_storage_permission_needed">Se necesita permiso de almacenamiento para abrir este archivo.</string>
+    <string name="page_placeholder">Página %1$d</string>
+    <string name="page_counter">%1$d / %2$d</string>
+    <string name="open_tabs_list">Ver todas las pestañas</string>
+    <string name="tabs_sheet_title">Pestañas abiertas (%1$d)</string>
+    <string name="close_all_tabs">Cerrar todas</string>
+    <string name="search_tabs_hint">Buscar PDF por nombre…</string>
+    <string name="no_matching_tabs">No se encontraron PDFs con ese nombre</string>
+    <string name="tab_row_page">Página %1$d</string>
+    <string name="tab_row_page_active">Página %1$d · Activo</string>
+    <string name="duplicate_pdf_title">Archivo ya abierto</string>
+    <string name="duplicate_pdf_message">«%1$s» ya está abierto en la página %2$d.\n\n¿Deseas continuar con el que ya tienes abierto o abrir otra copia?</string>
+    <string name="duplicate_pdf_continue">Continuar abierto</string>
+    <string name="duplicate_pdf_open_another">Abrir otra copia</string>
+    <string name="cancel">Cancelar</string>
+</resources>
