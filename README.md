@@ -3,6 +3,8 @@
 
 Lector de PDF **multipestaña, ultraliviano y de solo lectura** (Android 7.0+).
 
+Desarrollado por **Ever Ticona Huallpa** — **TERCIA S.R.L.**
+
 ## Descarga
 
 👉 **[Descargar PDF Multi Viewer (APK)](https://github.com/EverTicona/PDF-Multi-Viewer/releases/latest/download/PDF-Multi-Viewer.apk)**
