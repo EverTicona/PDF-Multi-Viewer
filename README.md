@@ -4,7 +4,7 @@ Lector de PDF **multipestaña, ultraliviano y de solo lectura** para teléfonos 
 
 ---
 
-## Descargar aplicación (APK final)
+## Descargar aplicación (APK)
 
 Puedes descargar el instalador firmado listo para instalar desde la sección **Releases** de este repositorio:
 
