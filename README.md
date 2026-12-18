@@ -7,7 +7,7 @@ Desarrollado por **Ever Ticona Huallpa** — **TERCIA S.R.L.**
 
 ## Descarga
 
-👉 **[Descargar PDF Multi Viewer (APK)](https://github.com/EverTicona/PDF-Multi-Viewer/releases/download/v1.0.1/PDF-Multi-Viewer.apk)**
+👉 **[Descargar PDF Multi Viewer (APK)](https://github.com/EverTicona/PDF-Multi-Viewer/releases/download/v1.0.3/PDF-Multi-Viewer.apk)**
 
 
 ## Características
