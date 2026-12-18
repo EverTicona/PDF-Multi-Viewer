@@ -8,7 +8,7 @@
     android:orientation="vertical"
     tools:context=".MainActivity">
 
-    <!-- Barra superior: pestañas desplazables + contador compacto + botón '+' -->
+    <!-- Barra superior: pestañas desplazables + lupa de búsqueda rápida + menú de 3 puntos -->
     <LinearLayout
         android:id="@+id/topTabBar"
         android:layout_width="match_parent"
@@ -38,50 +38,25 @@
             android:layout_height="18dp"
             android:background="#26888888" />
 
-        <!-- Botón compacto para ver/buscar todas las pestañas abiertas -->
-        <FrameLayout
-            android:id="@+id/btnTabList"
-            android:layout_width="wrap_content"
-            android:layout_height="40dp"
-            android:minWidth="32dp"
-            android:paddingEnd="3dp"
-            android:paddingStart="5dp"
-            android:background="?attr/selectableItemBackgroundBorderless"
-            android:clickable="true"
-            android:contentDescription="@string/open_tabs_list"
-            android:focusable="true"
-            android:visibility="gone"
-            tools:visibility="visible">
-
-            <TextView
-                android:id="@+id/tvTabCount"
-                android:layout_width="wrap_content"
-                android:layout_height="20dp"
-                android:minWidth="20dp"
-                android:layout_gravity="center"
-                android:background="@drawable/bg_tab_count"
-                android:gravity="center"
-                android:includeFontPadding="false"
-                android:paddingEnd="5dp"
-                android:paddingStart="5dp"
-                android:textColor="?attr/colorOnSurface"
-                android:textSize="11sp"
-                android:textStyle="bold"
-                tools:text="5" />
-        </FrameLayout>
-
-        <TextView
-            android:id="@+id/btnAddPdf"
+        <ImageButton
+            android:id="@+id/btnSearchPage"
             android:layout_width="36dp"
             android:layout_height="40dp"
             android:background="?attr/selectableItemBackgroundBorderless"
-            android:clickable="true"
-            android:contentDescription="@string/open_pdf"
-            android:focusable="true"
-            android:gravity="center"
-            android:text="@string/add_tab_symbol"
-            android:textColor="?attr/colorOnSurface"
-            android:textSize="20sp" />
+            android:contentDescription="@string/search_page_desc"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_search"
+            android:visibility="gone"
+            tools:visibility="visible" />
+
+        <ImageButton
+            android:id="@+id/btnMainMenu"
+            android:layout_width="36dp"
+            android:layout_height="40dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="@string/open_tabs_and_menu_desc"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_more_vert" />
     </LinearLayout>
 
     <View
@@ -96,7 +71,7 @@
         android:layout_weight="1"
         android:background="?attr/colorSurfaceVariant">
 
-        <com.example.pdfmultiviwer.ZoomablePdfContainer
+        <com.terciasrl.pdfmultiviewer.ZoomablePdfContainer
             android:id="@+id/zoomContainer"
             android:layout_width="match_parent"
             android:layout_height="match_parent">
@@ -111,7 +86,7 @@
                 android:scrollbars="vertical"
                 android:visibility="gone"
                 tools:listitem="@layout/item_pdf_page" />
-        </com.example.pdfmultiviwer.ZoomablePdfContainer>
+        </com.terciasrl.pdfmultiviewer.ZoomablePdfContainer>
 
         <LinearLayout
             android:id="@+id/emptyStateContainer"
@@ -155,10 +130,13 @@
             android:layout_gravity="bottom|end"
             android:layout_margin="12dp"
             android:background="#B3000000"
-            android:paddingBottom="4dp"
-            android:paddingEnd="10dp"
-            android:paddingStart="10dp"
-            android:paddingTop="4dp"
+            android:clickable="true"
+            android:contentDescription="@string/go_to_page_title"
+            android:focusable="true"
+            android:paddingBottom="5dp"
+            android:paddingEnd="11dp"
+            android:paddingStart="11dp"
+            android:paddingTop="5dp"
             android:textColor="#FFFFFFFF"
             android:textSize="12sp"
             android:visibility="gone"

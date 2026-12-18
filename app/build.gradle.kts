@@ -14,7 +14,7 @@ val hasReleaseSigning = keystorePropertiesFile.exists() &&
     !keystoreProperties.getProperty("storeFile").isNullOrBlank()
 
 android {
-    namespace = "com.example.pdfmultiviwer"
+    namespace = "com.terciasrl.pdfmultiviewer"
     compileSdk {
         version = release(37)
     }
@@ -23,8 +23,8 @@ android {
         applicationId = "com.terciasrl.pdfmultiviewer"
         minSdk = 24
         targetSdk = 37
-        versionCode = 3
-        versionName = "1.0.2"
+        versionCode = 4
+        versionName = "1.0.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

@@ -1,4 +1,4 @@
-package com.example.pdfmultiviwer
+package com.terciasrl.pdfmultiviewer
 
 import org.junit.Test
 

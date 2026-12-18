@@ -1,4 +1,4 @@
-package com.example.pdfmultiviwer
+package com.terciasrl.pdfmultiviewer
 
 import android.animation.ValueAnimator
 import android.content.Context

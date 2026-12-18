@@ -11,7 +11,7 @@
     android:minHeight="52dp"
     android:orientation="horizontal"
     android:paddingBottom="6dp"
-    android:paddingEnd="4dp"
+    android:paddingEnd="8dp"
     android:paddingStart="8dp"
     android:paddingTop="6dp">
 
@@ -52,17 +52,14 @@
             tools:text="Página 12 · Activo" />
     </LinearLayout>
 
-    <TextView
-        android:id="@+id/btnCloseTabRow"
-        android:layout_width="40dp"
-        android:layout_height="40dp"
-        android:background="?attr/selectableItemBackgroundBorderless"
-        android:clickable="true"
-        android:contentDescription="@string/close_tab"
-        android:focusable="true"
-        android:gravity="center"
-        android:text="@string/close_tab_symbol"
-        android:textColor="?attr/colorOnSurface"
-        android:textSize="14sp" />
+    <!-- Casilla de selección múltiple (visible solo al mantener presionado) -->
+    <CheckBox
+        android:id="@+id/cbSelectTabRow"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:clickable="false"
+        android:focusable="false"
+        android:visibility="gone"
+        tools:visibility="visible" />
 
 </LinearLayout>

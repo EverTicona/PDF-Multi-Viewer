@@ -1,23 +1,24 @@
-package com.example.pdfmultiviwer
+package com.terciasrl.pdfmultiviewer
 
-import android.Manifest
 import android.annotation.SuppressLint
 import android.app.ActivityManager
+import android.content.BroadcastReceiver
 import android.content.ContentResolver
+import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.text.Editable
+import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.LruCache
@@ -27,9 +28,14 @@ import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
+import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.PopupMenu
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
@@ -50,11 +56,10 @@ import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.tabs.TabLayout
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.util.Calendar
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.concurrent.ExecutorService
@@ -97,9 +102,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private lateinit var tabLayout: TabLayout
-    private lateinit var btnTabList: View
-    private lateinit var tvTabCount: TextView
-    private lateinit var btnAddPdf: TextView
+    private lateinit var btnSearchPage: ImageButton
+    private lateinit var btnMainMenu: ImageButton
     private lateinit var zoomContainer: ZoomablePdfContainer
     private lateinit var recyclerPdfPages: RecyclerView
     private lateinit var emptyStateContainer: View
@@ -109,6 +113,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pageAdapter: PdfPageAdapter
     private var tabsListDialog: BottomSheetDialog? = null
     private var duplicateDialog: AlertDialog? = null
+    private var confirmCloseDialog: AlertDialog? = null
+    private var goToPageDialog: AlertDialog? = null
 
     private val openTabs = mutableListOf<PdfTab>()
     private var activeTabIndex: Int = -1
@@ -116,7 +122,21 @@ class MainActivity : AppCompatActivity() {
     private var isUpdatingTabs: Boolean = false
     private var nextTabId: Long = 1L
     private var isLowRamMode: Boolean = false
-    private var pendingFileUrisForPermission: List<Uri>? = null
+    private var skipCloseTabConfirm: Boolean = false
+    private var sessionDayKey: Int = 0
+    private var isDateReceiverRegistered: Boolean = false
+
+    private val midnightResetRunnable = Runnable {
+        performMidnightResetAndClose()
+    }
+
+    private val dateChangedReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (currentDayKey() != sessionDayKey) {
+                performMidnightResetAndClose()
+            }
+        }
+    }
 
     // Dimensiones calculadas dinámicamente desde resources.displayMetrics.widthPixels
     private var displayPageWidthPx: Int = 1
@@ -159,21 +179,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-    private val storagePermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            val pending = pendingFileUrisForPermission
-            pendingFileUrisForPermission = null
-            if (granted && !pending.isNullOrEmpty()) {
-                openUris(pending, takePersistablePermission = false)
-            } else if (!granted) {
-                Toast.makeText(
-                    this,
-                    getString(R.string.error_storage_permission_needed),
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
-        }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -189,26 +194,43 @@ class MainActivity : AppCompatActivity() {
         computePageDimensions()
         initBitmapCache()
         initViews()
+        applyKeepScreenOnSetting()
         setupListeners()
 
-        if (savedInstanceState != null) {
+        // Limpiar cualquier sesión heredada antigua: al cerrar o reiniciar la app siempre inicia desde 0
+        getSharedPreferences(PREFS_LEGACY_SESSION, MODE_PRIVATE).edit { clear() }
+
+        val todayKey = currentDayKey()
+        val savedDayKey = savedInstanceState?.getInt(STATE_SESSION_DAY, -1) ?: -1
+        if (savedInstanceState != null && savedDayKey == todayKey) {
+            // Solo restaurar en cambios de configuración/rotación dentro del MISMO día
+            sessionDayKey = savedDayKey
+            skipCloseTabConfirm = savedInstanceState.getBoolean(STATE_SKIP_CLOSE_CONFIRM, false)
             restoreTabsState(savedInstanceState)
         } else {
-            val hasIncomingPdf = isSupportedIncomingIntent(intent) &&
-                extractUrisFromIntent(intent).isNotEmpty()
-            restorePersistedSession(openActiveImmediately = !hasIncomingPdf)
+            sessionDayKey = todayKey
+            skipCloseTabConfirm = false
             handleIncomingIntent(intent)
         }
 
-        // Limpiar temporales huérfanos en segundo plano (preservando solo los de pestañas activas)
+        // Limpiar cualquier archivo temporal o caché de sesiones pasadas
         val activeCachePaths = openTabs.mapNotNull { it.privateCachePath }.toSet()
         pdfExecutor.execute { cleanupStaleTempFilesOnWorker(activeCachePaths) }
 
+        registerMidnightWatcher()
+        scheduleMidnightReset()
         updateEmptyStateVisibility()
     }
 
     override fun onStart() {
         super.onStart()
+        // Si cruzó las 12:00 de la medianoche mientras la tablet estaba en reposo o en segundo plano, limpiar y cerrar
+        if (currentDayKey() != sessionDayKey) {
+            performMidnightResetAndClose()
+            return
+        }
+        scheduleMidnightReset()
+
         // Si los bitmaps se liberaron al pasar a segundo plano (onTrimMemory), re-renderizar visible de inmediato
         if (isActiveDocumentLoaded && openTabs.isNotEmpty()) {
             recyclerPdfPages.post {
@@ -223,14 +245,20 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        // Guardar posición de la pestaña actual antes de abrir un PDF externo como nueva pestaña
-        saveCurrentTabPosition()
+        if (currentDayKey() != sessionDayKey) {
+            // Cambio de día antes de abrir nuevo PDF externo: limpiar pestañas y caché de ayer primero
+            closeAllTabs()
+            skipCloseTabConfirm = false
+            sessionDayKey = currentDayKey()
+            scheduleMidnightReset()
+        } else {
+            saveCurrentTabPosition()
+        }
         handleIncomingIntent(intent)
     }
 
     override fun onPause() {
         saveCurrentTabPosition()
-        persistTabsSession()
         super.onPause()
     }
 
@@ -271,22 +299,100 @@ class MainActivity : AppCompatActivity() {
         outState.putIntArray(STATE_POSITIONS, openTabs.map { it.scrollPosition }.toIntArray())
         outState.putIntArray(STATE_OFFSETS, openTabs.map { it.scrollOffset }.toIntArray())
         outState.putInt(STATE_ACTIVE_INDEX, activeTabIndex)
+        outState.putInt(STATE_SESSION_DAY, sessionDayKey)
+        outState.putBoolean(STATE_SKIP_CLOSE_CONFIRM, skipCloseTabConfirm)
     }
 
     override fun onDestroy() {
+        unregisterMidnightWatcher()
         tabsListDialog?.dismiss()
         tabsListDialog = null
         duplicateDialog?.dismiss()
         duplicateDialog = null
+        confirmCloseDialog?.dismiss()
+        confirmCloseDialog = null
+        goToPageDialog?.dismiss()
+        goToPageDialog = null
         renderGeneration.incrementAndGet()
         clearRenderQueues()
         mainHandler.removeCallbacksAndMessages(null)
         clearAllBitmapsImmediate()
+        val wipeCache = isFinishing
         pdfExecutor.execute {
             closeNativeDocumentOnWorker()
+            if (wipeCache) {
+                cleanupStaleTempFilesOnWorker(emptySet())
+            }
         }
         pdfExecutor.shutdown()
         super.onDestroy()
+    }
+
+    private fun currentDayKey(): Int {
+        val cal = Calendar.getInstance()
+        return cal.get(Calendar.YEAR) * 10000 +
+            (cal.get(Calendar.MONTH) + 1) * 100 +
+            cal.get(Calendar.DAY_OF_MONTH)
+    }
+
+    private fun millisUntilNextMidnight(): Long {
+        val now = Calendar.getInstance()
+        val nextMidnight = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+            add(Calendar.DAY_OF_MONTH, 1)
+        }
+        return (nextMidnight.timeInMillis - now.timeInMillis).coerceAtLeast(1_000L)
+    }
+
+    private fun scheduleMidnightReset() {
+        mainHandler.removeCallbacks(midnightResetRunnable)
+        mainHandler.postDelayed(midnightResetRunnable, millisUntilNextMidnight())
+    }
+
+    private fun registerMidnightWatcher() {
+        if (isDateReceiverRegistered) return
+        val filter = IntentFilter(Intent.ACTION_DATE_CHANGED)
+        ContextCompat.registerReceiver(
+            this,
+            dateChangedReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        isDateReceiverRegistered = true
+    }
+
+    private fun unregisterMidnightWatcher() {
+        if (!isDateReceiverRegistered) return
+        try {
+            unregisterReceiver(dateChangedReceiver)
+        } catch (_: Exception) {
+        } finally {
+            isDateReceiverRegistered = false
+        }
+    }
+
+    /**
+     * A las 12:00 de la medianoche borra toda la caché, cierra todas las pestañas
+     * y cierra automáticamente la aplicación si quedó abierta.
+     */
+    private fun performMidnightResetAndClose() {
+        mainHandler.removeCallbacks(midnightResetRunnable)
+        tabsListDialog?.dismiss()
+        duplicateDialog?.dismiss()
+        confirmCloseDialog?.dismiss()
+        goToPageDialog?.dismiss()
+        skipCloseTabConfirm = false
+        closeAllTabs()
+        pdfExecutor.execute {
+            closeNativeDocumentOnWorker()
+            cleanupStaleTempFilesOnWorker(emptySet())
+        }
+        if (!isFinishing && !isDestroyed) {
+            finishAndRemoveTask()
+        }
     }
 
     private fun detectLowRamMode() {
@@ -330,9 +436,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun initViews() {
         tabLayout = findViewById(R.id.tabLayout)
-        btnTabList = findViewById(R.id.btnTabList)
-        tvTabCount = findViewById(R.id.tvTabCount)
-        btnAddPdf = findViewById(R.id.btnAddPdf)
+        btnSearchPage = findViewById(R.id.btnSearchPage)
+        btnMainMenu = findViewById(R.id.btnMainMenu)
         zoomContainer = findViewById(R.id.zoomContainer)
         recyclerPdfPages = findViewById(R.id.recyclerPdfPages)
         emptyStateContainer = findViewById(R.id.emptyStateContainer)
@@ -353,10 +458,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupListeners() {
-        val openClick = View.OnClickListener { launchDocumentPicker() }
-        btnAddPdf.setOnClickListener(openClick)
-        btnOpenFirstPdf.setOnClickListener(openClick)
-        btnTabList.setOnClickListener { showTabsListDialog() }
+        btnOpenFirstPdf.setOnClickListener { launchDocumentPicker() }
+        btnSearchPage.setOnClickListener { showGoToPageDialog() }
+        btnMainMenu.setOnClickListener { showTabsListDialog() }
+        tvPageIndicator.setOnClickListener { showGoToPageDialog() }
 
         tabLayout.addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
             if ((right - left) != (oldRight - oldLeft) && openTabs.isNotEmpty()) {
@@ -452,19 +557,6 @@ class MainActivity : AppCompatActivity() {
         takePersistablePermission: Boolean,
         cacheExternally: Boolean = false
     ) {
-        // En Android ≤ 12, si alguna URI usa esquema file://, verificar permiso READ_EXTERNAL_STORAGE
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU &&
-            uris.any { it.scheme == ContentResolver.SCHEME_FILE } &&
-            ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.READ_EXTERNAL_STORAGE
-            ) != PackageManager.PERMISSION_GRANTED
-        ) {
-            pendingFileUrisForPermission = uris
-            storagePermissionLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
-            return
-        }
-
         // Guardar posición exacta de la pestaña activa antes de abrir nuevas pestañas
         saveCurrentTabPosition()
 
@@ -523,7 +615,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
         updateEmptyStateVisibility()
-        persistTabsSession()
 
         if (pendingDuplicates.isNotEmpty()) {
             showNextDuplicateDialog(pendingDuplicates)
@@ -533,14 +624,13 @@ class MainActivity : AppCompatActivity() {
     private fun scheduleExternalCacheCopy(tab: PdfTab) {
         pdfExecutor.execute {
             if (tab.privateCachePath != null) return@execute
-            val copied = copyUriToPrivateDirOnWorker(tab.uri, EXTERNAL_TABS_CACHE_DIR, "ext_${tab.id}_${System.currentTimeMillis()}.pdf")
+            val copied = copyUriToPrivateDirOnWorker(
+                tab.uri,
+                EXTERNAL_TABS_CACHE_DIR,
+                "ext_${tab.id}_${System.currentTimeMillis()}.pdf"
+            )
             if (copied != null) {
                 tab.privateCachePath = copied.absolutePath
-                mainHandler.post {
-                    if (!isDestroyed) {
-                        persistTabsSession()
-                    }
-                }
             }
         }
     }
@@ -626,7 +716,6 @@ class MainActivity : AppCompatActivity() {
         }
         switchToTab(newIndex, updateTabSelection = true)
         updateEmptyStateVisibility()
-        persistTabsSession()
     }
 
     private fun addTabToLayout(pdfTab: PdfTab) {
@@ -641,7 +730,7 @@ class MainActivity : AppCompatActivity() {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dpToPx(8), 0, dpToPx(2), 0)
+            setPadding(dpToPx(8), dpToPx(3), dpToPx(2), dpToPx(3))
         }
 
         val titleView = TextView(this).apply {
@@ -672,7 +761,7 @@ class MainActivity : AppCompatActivity() {
                 setBackgroundResource(bgAttr.resourceId)
             }
             setOnClickListener {
-                closeTabById(pdfTab.id)
+                requestCloseTabById(pdfTab.id)
             }
         }
 
@@ -714,7 +803,10 @@ class MainActivity : AppCompatActivity() {
             val titleView = customView.getChildAt(0) as? TextView ?: continue
             val closeView = customView.getChildAt(1) as? TextView
 
-            customView.setPadding(padStartPx, 0, dpToPx(2), 0)
+            customView.setPadding(padStartPx, dpToPx(3), dpToPx(2), dpToPx(3))
+            val isSelectedTab = (i == activeTabIndex)
+            customView.setBackgroundResource(if (isSelectedTab) R.drawable.bg_tab_active else 0)
+            titleView.setTypeface(null, if (isSelectedTab) Typeface.BOLD else Typeface.NORMAL)
 
             val displayTitle = if (
                 isCompact &&
@@ -761,12 +853,219 @@ class MainActivity : AppCompatActivity() {
             cleanupStaleTempFilesOnWorker(emptySet())
         }
         updateEmptyStateVisibility()
-        persistTabsSession()
+    }
+
+    private fun isKeepScreenOnEnabled(): Boolean {
+        return getSharedPreferences(PREFS_SETTINGS, MODE_PRIVATE)
+            .getBoolean(PREF_KEY_KEEP_SCREEN_ON, false)
+    }
+
+    private fun setKeepScreenOnEnabled(enabled: Boolean) {
+        getSharedPreferences(PREFS_SETTINGS, MODE_PRIVATE).edit {
+            putBoolean(PREF_KEY_KEEP_SCREEN_ON, enabled)
+        }
+        applyKeepScreenOnSetting()
+    }
+
+    private fun applyKeepScreenOnSetting() {
+        if (isKeepScreenOnEnabled()) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    private fun showGoToPageDialog() {
+        val totalPages = pageAdapter.itemCount
+        if (totalPages <= 0) return
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpToPx(24), dpToPx(8), dpToPx(24), 0)
+        }
+
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            hint = getString(R.string.go_to_page_hint, totalPages)
+            maxLines = 1
+        }
+        container.addView(input)
+
+        goToPageDialog?.dismiss()
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.go_to_page_title)
+            .setView(container)
+            .setPositiveButton(R.string.go_to_page_action) { _, _ ->
+                val target = input.text?.toString()?.trim()?.toIntOrNull()
+                if (target != null && target in 1..totalPages) {
+                    zoomContainer.resetZoom()
+                    layoutManager.scrollToPositionWithOffset(target - 1, 0)
+                    recyclerPdfPages.post {
+                        updateVisibleRange()
+                        updatePageIndicator()
+                        ensureVisiblePagesRendered()
+                        scheduleAdjacentPrefetch(renderGeneration.get())
+                        saveCurrentTabPosition()
+                    }
+                }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .create()
+
+        dialog.setOnDismissListener {
+            if (goToPageDialog === dialog) {
+                goToPageDialog = null
+            }
+        }
+        goToPageDialog = dialog
+        dialog.show()
+        input.requestFocus()
+        input.post {
+            val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(input, 0)
+        }
+    }
+
+    private fun requestCloseTabById(tabId: Long, onClosed: (() -> Unit)? = null) {
+        val tab = openTabs.firstOrNull { it.id == tabId } ?: return
+        if (skipCloseTabConfirm) {
+            closeTabById(tabId)
+            onClosed?.invoke()
+            return
+        }
+
+        val textColor = resolveThemeColor(com.google.android.material.R.attr.colorOnSurface)
+        val contentLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpToPx(24), dpToPx(8), dpToPx(24), dpToPx(4))
+        }
+
+        val messageView = TextView(this).apply {
+            text = getString(R.string.confirm_close_tab_message, tab.title)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(textColor)
+        }
+
+        // Opción sutil y discreta solo dentro de este diálogo para no volver a preguntar en la sesión
+        val dontAskCheck = CheckBox(this).apply {
+            text = getString(R.string.dont_ask_again)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextColor(textColor)
+            alpha = 0.45f
+            scaleX = 0.88f
+            scaleY = 0.88f
+            pivotX = 0f
+            setPadding(dpToPx(2), 0, 0, 0)
+        }
+        val checkParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            topMargin = dpToPx(12)
+        }
+
+        contentLayout.addView(messageView)
+        contentLayout.addView(dontAskCheck, checkParams)
+
+        confirmCloseDialog?.dismiss()
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.confirm_close_tab_title)
+            .setView(contentLayout)
+            .setPositiveButton(R.string.confirm_close_tab_action) { _, _ ->
+                if (dontAskCheck.isChecked) {
+                    skipCloseTabConfirm = true
+                }
+                closeTabById(tabId)
+                onClosed?.invoke()
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .create()
+
+        dialog.setOnDismissListener {
+            if (confirmCloseDialog === dialog) {
+                confirmCloseDialog = null
+            }
+        }
+        confirmCloseDialog = dialog
+        dialog.show()
+    }
+
+    private fun confirmCloseAllTabs(sheetDialog: BottomSheetDialog?) {
+        if (openTabs.isEmpty()) return
+        confirmCloseDialog?.dismiss()
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.confirm_close_all_title)
+            .setMessage(getString(R.string.confirm_close_all_message, openTabs.size))
+            .setPositiveButton(R.string.confirm_close_all_action) { _, _ ->
+                closeAllTabs()
+                sheetDialog?.dismiss()
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .create()
+
+        dialog.setOnDismissListener {
+            if (confirmCloseDialog === dialog) {
+                confirmCloseDialog = null
+            }
+        }
+        confirmCloseDialog = dialog
+        dialog.show()
+    }
+
+    private fun showSheetOverflowMenu(anchor: View, sheetDialog: BottomSheetDialog) {
+        val popup = PopupMenu(this, anchor)
+        val keepScreenItem = popup.menu.add(0, MENU_ID_KEEP_SCREEN_ON, 0, R.string.menu_keep_screen_on)
+        keepScreenItem.isCheckable = true
+        keepScreenItem.isChecked = isKeepScreenOnEnabled()
+
+        if (openTabs.isNotEmpty()) {
+            popup.menu.add(0, MENU_ID_CLOSE_ALL, 1, R.string.close_all_tabs)
+        }
+
+        popup.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                MENU_ID_KEEP_SCREEN_ON -> {
+                    setKeepScreenOnEnabled(!isKeepScreenOnEnabled())
+                    true
+                }
+                MENU_ID_CLOSE_ALL -> {
+                    confirmCloseAllTabs(sheetDialog)
+                    true
+                }
+                else -> false
+            }
+        }
+        popup.show()
+    }
+
+    private fun confirmCloseSelectedTabs(selectedIds: Set<Long>, onClosed: () -> Unit) {
+        if (selectedIds.isEmpty()) return
+        if (selectedIds.size == 1) {
+            requestCloseTabById(selectedIds.first(), onClosed)
+            return
+        }
+
+        confirmCloseDialog?.dismiss()
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.confirm_close_selected_title)
+            .setMessage(getString(R.string.confirm_close_selected_message, selectedIds.size))
+            .setPositiveButton(R.string.confirm_close_tab_action) { _, _ ->
+                closeTabsByIds(selectedIds)
+                onClosed()
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .create()
+
+        dialog.setOnDismissListener {
+            if (confirmCloseDialog === dialog) {
+                confirmCloseDialog = null
+            }
+        }
+        confirmCloseDialog = dialog
+        dialog.show()
     }
 
     private fun showTabsListDialog() {
-        if (openTabs.isEmpty()) return
-        // Actualizar página actual de la pestaña activa antes de mostrar la lista
         saveCurrentTabPosition()
 
         tabsListDialog?.dismiss()
@@ -774,43 +1073,92 @@ class MainActivity : AppCompatActivity() {
         val sheetView = LayoutInflater.from(this).inflate(R.layout.dialog_tabs_list, null)
         dialog.setContentView(sheetView)
 
+        val sheetNormalHeader: View = sheetView.findViewById(R.id.sheetNormalHeader)
+        val sheetSelectionHeader: View = sheetView.findViewById(R.id.sheetSelectionHeader)
         val tvSheetTitle: TextView = sheetView.findViewById(R.id.tvSheetTitle)
-        val btnCloseAllTabs: TextView = sheetView.findViewById(R.id.btnCloseAllTabs)
+        val btnSheetOpenPdf: TextView = sheetView.findViewById(R.id.btnSheetOpenPdf)
+        val btnTabsMenu: ImageButton = sheetView.findViewById(R.id.btnTabsMenu)
+        val tvSelectionCount: TextView = sheetView.findViewById(R.id.tvSelectionCount)
+        val btnCancelSelection: TextView = sheetView.findViewById(R.id.btnCancelSelection)
+        val btnCloseSelectedTabs: TextView = sheetView.findViewById(R.id.btnCloseSelectedTabs)
         val etSearchTabs: EditText = sheetView.findViewById(R.id.etSearchTabs)
         val recyclerTabsList: RecyclerView = sheetView.findViewById(R.id.recyclerTabsList)
         val tvNoSearchResults: TextView = sheetView.findViewById(R.id.tvNoSearchResults)
 
+        btnSheetOpenPdf.setOnClickListener {
+            dialog.dismiss()
+            launchDocumentPicker()
+        }
+
         var currentQuery = ""
+        val selectedIds = LinkedHashSet<Long>()
         lateinit var listAdapter: TabsListAdapter
 
         fun refreshSheetList() {
-            if (openTabs.isEmpty()) {
-                dialog.dismiss()
+            val openIds = openTabs.map { it.id }.toHashSet()
+            selectedIds.retainAll(openIds)
+
+            val hasTabs = openTabs.isNotEmpty()
+            val inSelectionMode = selectedIds.isNotEmpty()
+
+            sheetNormalHeader.visibility = if (inSelectionMode) View.GONE else View.VISIBLE
+            sheetSelectionHeader.visibility = if (inSelectionMode) View.VISIBLE else View.GONE
+
+            if (inSelectionMode) {
+                tvSelectionCount.text = if (selectedIds.size == 1) {
+                    getString(R.string.selected_count_one)
+                } else {
+                    getString(R.string.selected_count, selectedIds.size)
+                }
+                btnCloseSelectedTabs.text = getString(R.string.close_selected_action, selectedIds.size)
+            } else {
+                tvSheetTitle.text = if (hasTabs) {
+                    getString(R.string.tabs_sheet_title, openTabs.size)
+                } else {
+                    getString(R.string.tabs_sheet_empty_title)
+                }
+            }
+
+            etSearchTabs.visibility = if (openTabs.size >= 2) View.VISIBLE else View.GONE
+
+            if (!hasTabs) {
+                listAdapter.submit(emptyList(), -1L, emptySet())
+                recyclerTabsList.visibility = View.GONE
+                tvNoSearchResults.visibility = View.GONE
                 return
             }
-            tvSheetTitle.text = getString(R.string.tabs_sheet_title, openTabs.size)
+
             val filtered = if (currentQuery.isBlank()) {
                 openTabs.toList()
             } else {
                 openTabs.filter { it.title.contains(currentQuery, ignoreCase = true) }
             }
             val activeId = openTabs.getOrNull(activeTabIndex)?.id ?: -1L
-            listAdapter.submit(filtered, activeId)
+            listAdapter.submit(filtered, activeId, selectedIds.toSet())
             val hasResults = filtered.isNotEmpty()
             recyclerTabsList.visibility = if (hasResults) View.VISIBLE else View.GONE
             tvNoSearchResults.visibility = if (hasResults) View.GONE else View.VISIBLE
         }
 
         listAdapter = TabsListAdapter(
-            onSelectTab = { selectedTab ->
-                val targetIdx = openTabs.indexOfFirst { it.id == selectedTab.id }
-                if (targetIdx in openTabs.indices && targetIdx != activeTabIndex) {
-                    switchToTab(targetIdx, updateTabSelection = true)
+            onTapTab = { tappedTab ->
+                if (selectedIds.isNotEmpty()) {
+                    if (!selectedIds.add(tappedTab.id)) {
+                        selectedIds.remove(tappedTab.id)
+                    }
+                    refreshSheetList()
+                } else {
+                    val targetIdx = openTabs.indexOfFirst { it.id == tappedTab.id }
+                    if (targetIdx in openTabs.indices && targetIdx != activeTabIndex) {
+                        switchToTab(targetIdx, updateTabSelection = true)
+                    }
+                    dialog.dismiss()
                 }
-                dialog.dismiss()
             },
-            onCloseTab = { tabToClose ->
-                closeTabById(tabToClose.id)
+            onLongPressTab = { pressedTab ->
+                if (!selectedIds.add(pressedTab.id)) {
+                    selectedIds.remove(pressedTab.id)
+                }
                 refreshSheetList()
             }
         )
@@ -818,9 +1166,25 @@ class MainActivity : AppCompatActivity() {
         recyclerTabsList.layoutManager = LinearLayoutManager(this)
         recyclerTabsList.adapter = listAdapter
 
-        btnCloseAllTabs.setOnClickListener {
-            closeAllTabs()
-            dialog.dismiss()
+        btnTabsMenu.setOnClickListener { anchor ->
+            showSheetOverflowMenu(anchor, dialog)
+        }
+
+        btnCancelSelection.setOnClickListener {
+            selectedIds.clear()
+            refreshSheetList()
+        }
+
+        btnCloseSelectedTabs.setOnClickListener {
+            val idsToClose = selectedIds.toSet()
+            confirmCloseSelectedTabs(idsToClose) {
+                selectedIds.clear()
+                if (openTabs.isEmpty()) {
+                    dialog.dismiss()
+                } else {
+                    refreshSheetList()
+                }
+            }
         }
 
         etSearchTabs.addTextChangedListener(object : TextWatcher {
@@ -927,7 +1291,63 @@ class MainActivity : AppCompatActivity() {
             openActiveDocument()
         }
         updateEmptyStateVisibility()
-        persistTabsSession()
+    }
+
+    private fun closeTabsByIds(tabIds: Set<Long>) {
+        if (tabIds.isEmpty() || openTabs.isEmpty()) return
+
+        saveCurrentTabPosition()
+
+        val activeTabId = openTabs.getOrNull(activeTabIndex)?.id
+        val closingActive = activeTabId != null && activeTabId in tabIds
+        if (closingActive) {
+            releaseActiveDocument()
+        }
+
+        val pathsToDelete = ArrayList<String>()
+        isUpdatingTabs = true
+        try {
+            for (i in openTabs.lastIndex downTo 0) {
+                if (openTabs[i].id in tabIds) {
+                    val removed = openTabs.removeAt(i)
+                    removed.privateCachePath?.let { pathsToDelete.add(it) }
+                    tabLayout.removeTabAt(i)
+                }
+            }
+
+            when {
+                openTabs.isEmpty() -> {
+                    activeTabIndex = -1
+                }
+                !closingActive && activeTabId != null -> {
+                    activeTabIndex = openTabs.indexOfFirst { it.id == activeTabId }
+                        .coerceIn(0, openTabs.lastIndex)
+                    tabLayout.getTabAt(activeTabIndex)?.select()
+                }
+                else -> {
+                    activeTabIndex = activeTabIndex.coerceIn(0, openTabs.lastIndex)
+                    tabLayout.getTabAt(activeTabIndex)?.select()
+                }
+            }
+        } finally {
+            isUpdatingTabs = false
+        }
+
+        if (pathsToDelete.isNotEmpty()) {
+            pdfExecutor.execute {
+                for (path in pathsToDelete) {
+                    try {
+                        File(path).delete()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+
+        if (closingActive && activeTabIndex in openTabs.indices) {
+            openActiveDocument()
+        }
+        updateEmptyStateVisibility()
     }
 
     private fun releaseActiveDocument() {
@@ -1510,161 +1930,11 @@ class MainActivity : AppCompatActivity() {
         openActiveDocument()
     }
 
-    private fun persistTabsSession() {
-        val prefs = getSharedPreferences(PREFS_SESSION, MODE_PRIVATE)
-        if (openTabs.isEmpty()) {
-            prefs.edit { clear() }
-            return
-        }
-        val array = JSONArray()
-        for (tab in openTabs) {
-            val obj = JSONObject()
-                .put("u", tab.uri.toString())
-                .put("t", tab.title)
-                .put("s", tab.fileSizeBytes)
-                .put("c", tab.privateCachePath.orEmpty())
-                .put("p", tab.scrollPosition)
-                .put("o", tab.scrollOffset)
-            array.put(obj)
-        }
-        prefs.edit {
-            putString(PREF_KEY_TABS_JSON, array.toString())
-            putInt(PREF_KEY_ACTIVE_INDEX, activeTabIndex)
-            putLong(PREF_KEY_APP_UPDATE_TIME, getAppUpdateStamp())
-        }
-    }
-
-    private fun restorePersistedSession(openActiveImmediately: Boolean) {
-        val prefs = getSharedPreferences(PREFS_SESSION, MODE_PRIVATE)
-        val currentUpdateTime = getAppUpdateStamp()
-        val savedUpdateTime = prefs.getLong(PREF_KEY_APP_UPDATE_TIME, -1L)
-        if (savedUpdateTime == -1L ||
-            (currentUpdateTime > 0L && savedUpdateTime != currentUpdateTime)
-        ) {
-            // La app fue actualizada o reinstalada: iniciar limpia desde 0 sin mostrar errores
-            prefs.edit { clear() }
-            return
-        }
-
-        val rawJson = prefs.getString(PREF_KEY_TABS_JSON, null) ?: return
-        val savedActive = prefs.getInt(PREF_KEY_ACTIVE_INDEX, 0)
-
-        try {
-            val array = JSONArray(rawJson)
-            if (array.length() == 0) return
-
-            val persistedReadUris = try {
-                contentResolver.persistedUriPermissions
-                    .filter { it.isReadPermission }
-                    .map { it.uri }
-                    .toSet()
-            } catch (_: Exception) {
-                emptySet()
-            }
-
-            var skippedInvalid = false
-            isUpdatingTabs = true
-            try {
-                openTabs.clear()
-                tabLayout.removeAllTabs()
-                for (i in 0 until array.length()) {
-                    val obj = array.optJSONObject(i) ?: continue
-                    val uriStr = obj.optString("u", "")
-                    if (uriStr.isBlank()) continue
-                    val uri = Uri.parse(uriStr)
-                    val cachePath = obj.optString("c", "").takeIf { it.isNotBlank() }
-
-                    // Validar silenciosamente que el archivo/caché siga existiendo y sea legible
-                    if (!isRestorableTabAccessible(uri, cachePath, persistedReadUris)) {
-                        skippedInvalid = true
-                        continue
-                    }
-
-                    val title = obj.optString("t", "").ifBlank { resolvePdfMetadata(uri).title }
-                    val size = obj.optLong("s", -1L)
-                    val pos = obj.optInt("p", 0).coerceAtLeast(0)
-                    val off = obj.optInt("o", 0).coerceAtMost(0)
-                    val pdfTab = PdfTab(
-                        id = nextTabId++,
-                        uri = uri,
-                        title = title,
-                        fileSizeBytes = size,
-                        privateCachePath = cachePath,
-                        scrollPosition = pos,
-                        scrollOffset = off
-                    )
-                    openTabs.add(pdfTab)
-                    addTabToLayout(pdfTab)
-                }
-                if (openTabs.isNotEmpty()) {
-                    activeTabIndex = savedActive.coerceIn(0, openTabs.lastIndex)
-                    tabLayout.getTabAt(activeTabIndex)?.select()
-                } else {
-                    activeTabIndex = -1
-                }
-            } finally {
-                isUpdatingTabs = false
-            }
-
-            if (openTabs.isEmpty()) {
-                prefs.edit { clear() }
-                return
-            }
-            if (skippedInvalid) {
-                persistTabsSession()
-            }
-            if (openActiveImmediately) {
-                openActiveDocument()
-            }
-        } catch (_: Exception) {
-            prefs.edit { clear() }
-        }
-    }
-
-    private fun isRestorableTabAccessible(
-        uri: Uri,
-        cachePath: String?,
-        persistedReadUris: Set<Uri>
-    ): Boolean {
-        if (cachePath != null) {
-            val cachedFile = File(cachePath)
-            return cachedFile.exists() && cachedFile.length() > 0L
-        }
-        if (uri.scheme == ContentResolver.SCHEME_FILE) {
-            val file = uri.path?.let { File(it) } ?: return false
-            return file.exists() && file.canRead() && file.length() > 0L
-        }
-        if (uri !in persistedReadUris) {
-            // URI temporal sin caché privada local -> ya no es confiable tras reinicio
-            return false
-        }
-        return try {
-            contentResolver.openFileDescriptor(uri, "r")?.use { true } ?: false
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    private fun getAppUpdateStamp(): Long {
-        return try {
-            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
-            } else {
-                @Suppress("DEPRECATION")
-                packageManager.getPackageInfo(packageName, 0)
-            }
-            info.lastUpdateTime
-        } catch (_: Exception) {
-            0L
-        }
-    }
-
     private fun updateEmptyStateVisibility() {
         val hasTabs = openTabs.isNotEmpty()
         emptyStateContainer.visibility = if (hasTabs) View.GONE else View.VISIBLE
         recyclerPdfPages.visibility = if (hasTabs) View.VISIBLE else View.GONE
-        btnTabList.visibility = if (hasTabs) View.VISIBLE else View.GONE
-        tvTabCount.text = openTabs.size.toString()
+        btnSearchPage.visibility = if (hasTabs) View.VISIBLE else View.GONE
         if (hasTabs) {
             updateAllTabWidths()
         } else {
@@ -1921,17 +2191,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private inner class TabsListAdapter(
-        private val onSelectTab: (PdfTab) -> Unit,
-        private val onCloseTab: (PdfTab) -> Unit
+        private val onTapTab: (PdfTab) -> Unit,
+        private val onLongPressTab: (PdfTab) -> Unit
     ) : RecyclerView.Adapter<TabsListAdapter.TabRowViewHolder>() {
 
         private var items: List<PdfTab> = emptyList()
         private var activeTabId: Long = -1L
+        private var selectedTabIds: Set<Long> = emptySet()
 
         @SuppressLint("NotifyDataSetChanged")
-        fun submit(newItems: List<PdfTab>, activeId: Long) {
+        fun submit(newItems: List<PdfTab>, activeId: Long, selectedIds: Set<Long>) {
             items = newItems
             activeTabId = activeId
+            selectedTabIds = selectedIds
             notifyDataSetChanged()
         }
 
@@ -1944,6 +2216,8 @@ class MainActivity : AppCompatActivity() {
         override fun onBindViewHolder(holder: TabRowViewHolder, position: Int) {
             val tab = items[position]
             val isActive = tab.id == activeTabId
+            val inSelectionMode = selectedTabIds.isNotEmpty()
+            val isSelected = tab.id in selectedTabIds
             val currentPageNumber = tab.scrollPosition + 1
 
             holder.tvTitle.text = tab.title
@@ -1955,8 +2229,25 @@ class MainActivity : AppCompatActivity() {
             }
             holder.viewActiveIndicator.visibility = if (isActive) View.VISIBLE else View.INVISIBLE
 
-            holder.itemView.setOnClickListener { onSelectTab(tab) }
-            holder.btnClose.setOnClickListener { onCloseTab(tab) }
+            holder.cbSelect.visibility = if (inSelectionMode) View.VISIBLE else View.GONE
+            holder.cbSelect.isChecked = isSelected
+
+            if (isSelected) {
+                holder.itemView.setBackgroundResource(R.drawable.bg_tab_active)
+            } else {
+                val bgAttr = TypedValue()
+                if (theme.resolveAttribute(android.R.attr.selectableItemBackground, bgAttr, true)) {
+                    holder.itemView.setBackgroundResource(bgAttr.resourceId)
+                } else {
+                    holder.itemView.background = null
+                }
+            }
+
+            holder.itemView.setOnClickListener { onTapTab(tab) }
+            holder.itemView.setOnLongClickListener {
+                onLongPressTab(tab)
+                true
+            }
         }
 
         override fun getItemCount(): Int = items.size
@@ -1965,7 +2256,7 @@ class MainActivity : AppCompatActivity() {
             val viewActiveIndicator: View = itemView.findViewById(R.id.viewActiveIndicator)
             val tvTitle: TextView = itemView.findViewById(R.id.tvTabRowTitle)
             val tvSubtitle: TextView = itemView.findViewById(R.id.tvTabRowSubtitle)
-            val btnClose: TextView = itemView.findViewById(R.id.btnCloseTabRow)
+            val cbSelect: CheckBox = itemView.findViewById(R.id.cbSelectTabRow)
         }
     }
 
@@ -1977,11 +2268,14 @@ class MainActivity : AppCompatActivity() {
         private const val STATE_POSITIONS = "state_positions"
         private const val STATE_OFFSETS = "state_offsets"
         private const val STATE_ACTIVE_INDEX = "state_active_index"
+        private const val STATE_SESSION_DAY = "state_session_day"
+        private const val STATE_SKIP_CLOSE_CONFIRM = "state_skip_close_confirm"
 
-        private const val PREFS_SESSION = "pdf_multi_viewer_session"
-        private const val PREF_KEY_TABS_JSON = "tabs_json"
-        private const val PREF_KEY_ACTIVE_INDEX = "active_index"
-        private const val PREF_KEY_APP_UPDATE_TIME = "app_update_time"
+        private const val PREFS_LEGACY_SESSION = "pdf_multi_viewer_session"
+        private const val PREFS_SETTINGS = "pdf_multi_viewer_settings"
+        private const val PREF_KEY_KEEP_SCREEN_ON = "keep_screen_on"
+        private const val MENU_ID_KEEP_SCREEN_ON = 1001
+        private const val MENU_ID_CLOSE_ALL = 1002
         private const val TEMP_PDF_DIR = "pdf_temp"
         private const val EXTERNAL_TABS_CACHE_DIR = "external_tabs"
 
